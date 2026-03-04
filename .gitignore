@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.so
+*.egg-info/
+*.egg
+*.whl
+
+# Build artifacts
+build/
+dist/
+
+# CUDA / compiler outputs
+*.o
+*.obj
+*.ptx
+*.cubin
+*.fatbin
+
+# Environment
+.venv/
+venv/
+.env/
+
+# Editor/OS
+.DS_Store
+.idea/
+.vscode/
+minigrad/*.so
