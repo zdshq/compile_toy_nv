@@ -1,7 +1,7 @@
 #include <cuda_runtime.h>
 #include <stdio.h>
-#include <stdint.h>
 
+// `cuda_check` 统一检查 CUDA API 调用是否成功。
 static inline bool cuda_check(cudaError_t err, const char* file, int line) {
   if (err != cudaSuccess) {
     fprintf(stderr, "CUDA error %s:%d: %s\n", file, line, cudaGetErrorString(err));
@@ -12,34 +12,78 @@ static inline bool cuda_check(cudaError_t err, const char* file, int line) {
 
 #define CUDA_CHECK(call) cuda_check((call), __FILE__, __LINE__)
 
-extern "C" {
+namespace {
 
-bool cuda_alloc(float** out, size_t count) {
-  return CUDA_CHECK(cudaMalloc((void**)out, count * sizeof(float)));
-}
+// `kElementwiseThreads` 是一维逐元素 kernel 默认线程数。
+constexpr int kElementwiseThreads = 256;
+// `kMatmulTile` 是 shared-memory matmul 使用的 tile 大小。
+constexpr int kMatmulTile = 16;
 
-bool cuda_free(float* ptr) {
-  return CUDA_CHECK(cudaFree(ptr));
-}
+template <bool HasBias>
+__global__ void matmul_tiled_kernel(const float* A, const float* B, const float* bias, float* C,
+                                    int a_rows, int a_cols, int b_rows, int b_cols,
+                                    int transA, int transB) {
+  // `As` 与 `Bs` 是当前 tile 的 shared-memory 缓冲区。
+  __shared__ float As[kMatmulTile][kMatmulTile];
+  __shared__ float Bs[kMatmulTile][kMatmulTile];
 
-bool cuda_memcpy_htod(float* dst, const float* src, size_t count) {
-  return CUDA_CHECK(cudaMemcpy(dst, src, count * sizeof(float), cudaMemcpyHostToDevice));
-}
+  // `row` 与 `col` 是当前线程负责输出元素的全局坐标。
+  const int row = blockIdx.y * kMatmulTile + threadIdx.y;
+  const int col = blockIdx.x * kMatmulTile + threadIdx.x;
 
-bool cuda_memcpy_dtoh(float* dst, const float* src, size_t count) {
-  return CUDA_CHECK(cudaMemcpy(dst, src, count * sizeof(float), cudaMemcpyDeviceToHost));
+  // `M`、`K`、`N` 是考虑转置后的矩阵乘维度。
+  const int M = transA ? a_cols : a_rows;
+  const int K = transA ? a_rows : a_cols;
+  const int N = transB ? b_rows : b_cols;
+
+  // `acc` 累积当前输出元素的乘加结果。
+  float acc = 0.0f;
+  // `tiles` 是沿着 K 维要遍历的 tile 数量。
+  const int tiles = (K + kMatmulTile - 1) / kMatmulTile;
+
+  for (int tile = 0; tile < tiles; ++tile) {
+    // `a_k` 是当前线程从 A 中装载的数据所在的 K 坐标。
+    const int a_k = tile * kMatmulTile + threadIdx.x;
+    if (row < M && a_k < K) {
+      // `a_index` 是 A 中对应元素的一维线性下标。
+      const int a_index = transA ? (a_k * a_cols + row) : (row * a_cols + a_k);
+      As[threadIdx.y][threadIdx.x] = A[a_index];
+    } else {
+      As[threadIdx.y][threadIdx.x] = 0.0f;
+    }
+
+    // `b_k` 是当前线程从 B 中装载的数据所在的 K 坐标。
+    const int b_k = tile * kMatmulTile + threadIdx.y;
+    if (col < N && b_k < K) {
+      // `b_index` 是 B 中对应元素的一维线性下标。
+      const int b_index = transB ? (col * b_cols + b_k) : (b_k * b_cols + col);
+      Bs[threadIdx.y][threadIdx.x] = B[b_index];
+    } else {
+      Bs[threadIdx.y][threadIdx.x] = 0.0f;
+    }
+
+    __syncthreads();
+
+#pragma unroll
+    for (int k = 0; k < kMatmulTile; ++k) {
+      acc += As[threadIdx.y][k] * Bs[k][threadIdx.x];
+    }
+
+    __syncthreads();
+  }
+
+  if (row < M && col < N) {
+    if (HasBias) {
+      acc += bias[col];
+    }
+    C[row * N + col] = acc;
+  }
 }
 
 __global__ void fill_kernel(float* out, float val, int n) {
+  // `idx` 是当前线程处理的一维下标。
   int idx = blockIdx.x * blockDim.x + threadIdx.x;
   if (idx < n) out[idx] = val;
-}
-
-bool cuda_fill(float* out, float val, int n) {
-  int threads = 256;
-  int blocks = (n + threads - 1) / threads;
-  fill_kernel<<<blocks, threads>>>(out, val, n);
-  return CUDA_CHECK(cudaGetLastError());
 }
 
 __global__ void add_kernel(const float* a, const float* b, float* out, int n) {
@@ -78,6 +122,7 @@ __global__ void relu_backward_kernel(const float* grad, const float* input, floa
 }
 
 __global__ void add_bias_kernel(const float* a, const float* b, float* out, int m, int n) {
+  // `row` 与 `col` 是二维输出坐标。
   int row = blockIdx.y * blockDim.y + threadIdx.y;
   int col = blockIdx.x * blockDim.x + threadIdx.x;
   if (row < m && col < n) {
@@ -93,78 +138,107 @@ __global__ void sum_rows_kernel(const float* a, float* out, int m, int n) {
   }
 }
 
-__global__ void matmul_kernel(const float* A, const float* B, float* C,
-                              int a_rows, int a_cols, int b_rows, int b_cols,
-                              int transA, int transB) {
-  int row = blockIdx.y * blockDim.y + threadIdx.y;
-  int col = blockIdx.x * blockDim.x + threadIdx.x;
+__global__ void sum_kernel(const float* a, float* out, int n) {
+  // `block_sum` 暂存当前 block 的局部规约结果。
+  __shared__ float block_sum[kElementwiseThreads];
+  // `tid` 是线程在线程块内的编号。
+  int tid = threadIdx.x;
+  // `idx` 是当前线程负责的起始全局下标。
+  int idx = blockIdx.x * blockDim.x + tid;
+  // `stride` 是网格跨步，用于处理超长向量。
+  int stride = blockDim.x * gridDim.x;
 
-  int A_rows_t = transA ? a_cols : a_rows;
-  int A_cols_t = transA ? a_rows : a_cols;
-  int B_rows_t = transB ? b_cols : b_rows;
-  int B_cols_t = transB ? b_rows : b_cols;
+  // `local` 累积当前线程负责的所有元素和。
+  float local = 0.0f;
+  for (int i = idx; i < n; i += stride) {
+    local += a[i];
+  }
+  block_sum[tid] = local;
+  __syncthreads();
 
-  if (row < A_rows_t && col < B_cols_t) {
-    float sum = 0.0f;
-    for (int k = 0; k < A_cols_t; ++k) {
-      float aval = transA ? A[k * a_cols + row] : A[row * a_cols + k];
-      float bval = transB ? B[col * b_cols + k] : B[k * b_cols + col];
-      sum += aval * bval;
+  for (int offset = blockDim.x / 2; offset > 0; offset >>= 1) {
+    if (tid < offset) {
+      block_sum[tid] += block_sum[tid + offset];
     }
-    C[row * B_cols_t + col] = sum;
+    __syncthreads();
+  }
+
+  if (tid == 0) {
+    atomicAdd(out, block_sum[0]);
   }
 }
 
+}  // namespace
+
+extern "C" {
+
+bool cuda_alloc(float** out, size_t count) {
+  return CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(out), count * sizeof(float)));
+}
+
+bool cuda_free(float* ptr) {
+  return CUDA_CHECK(cudaFree(ptr));
+}
+
+bool cuda_memcpy_htod(float* dst, const float* src, size_t count) {
+  return CUDA_CHECK(cudaMemcpy(dst, src, count * sizeof(float), cudaMemcpyHostToDevice));
+}
+
+bool cuda_memcpy_dtoh(float* dst, const float* src, size_t count) {
+  return CUDA_CHECK(cudaMemcpy(dst, src, count * sizeof(float), cudaMemcpyDeviceToHost));
+}
+
+bool cuda_fill(float* out, float val, int n) {
+  // `blocks` 是一维 kernel 需要启动的 block 数。
+  int blocks = (n + kElementwiseThreads - 1) / kElementwiseThreads;
+  fill_kernel<<<blocks, kElementwiseThreads>>>(out, val, n);
+  return CUDA_CHECK(cudaGetLastError());
+}
+
 bool cuda_add(const float* a, const float* b, float* out, int n) {
-  int threads = 256;
-  int blocks = (n + threads - 1) / threads;
-  add_kernel<<<blocks, threads>>>(a, b, out, n);
+  int blocks = (n + kElementwiseThreads - 1) / kElementwiseThreads;
+  add_kernel<<<blocks, kElementwiseThreads>>>(a, b, out, n);
   return CUDA_CHECK(cudaGetLastError());
 }
 
 bool cuda_sub(const float* a, const float* b, float* out, int n) {
-  int threads = 256;
-  int blocks = (n + threads - 1) / threads;
-  sub_kernel<<<blocks, threads>>>(a, b, out, n);
+  int blocks = (n + kElementwiseThreads - 1) / kElementwiseThreads;
+  sub_kernel<<<blocks, kElementwiseThreads>>>(a, b, out, n);
   return CUDA_CHECK(cudaGetLastError());
 }
 
 bool cuda_mul(const float* a, const float* b, float* out, int n) {
-  int threads = 256;
-  int blocks = (n + threads - 1) / threads;
-  mul_kernel<<<blocks, threads>>>(a, b, out, n);
+  int blocks = (n + kElementwiseThreads - 1) / kElementwiseThreads;
+  mul_kernel<<<blocks, kElementwiseThreads>>>(a, b, out, n);
   return CUDA_CHECK(cudaGetLastError());
 }
 
 bool cuda_mul_scalar(const float* a, float scalar, float* out, int n) {
-  int threads = 256;
-  int blocks = (n + threads - 1) / threads;
-  mul_scalar_kernel<<<blocks, threads>>>(a, scalar, out, n);
+  int blocks = (n + kElementwiseThreads - 1) / kElementwiseThreads;
+  mul_scalar_kernel<<<blocks, kElementwiseThreads>>>(a, scalar, out, n);
   return CUDA_CHECK(cudaGetLastError());
 }
 
 bool cuda_div_scalar(const float* a, float scalar, float* out, int n) {
-  int threads = 256;
-  int blocks = (n + threads - 1) / threads;
-  div_scalar_kernel<<<blocks, threads>>>(a, scalar, out, n);
+  int blocks = (n + kElementwiseThreads - 1) / kElementwiseThreads;
+  div_scalar_kernel<<<blocks, kElementwiseThreads>>>(a, scalar, out, n);
   return CUDA_CHECK(cudaGetLastError());
 }
 
 bool cuda_relu(const float* a, float* out, int n) {
-  int threads = 256;
-  int blocks = (n + threads - 1) / threads;
-  relu_kernel<<<blocks, threads>>>(a, out, n);
+  int blocks = (n + kElementwiseThreads - 1) / kElementwiseThreads;
+  relu_kernel<<<blocks, kElementwiseThreads>>>(a, out, n);
   return CUDA_CHECK(cudaGetLastError());
 }
 
 bool cuda_relu_backward(const float* grad, const float* input, float* out, int n) {
-  int threads = 256;
-  int blocks = (n + threads - 1) / threads;
-  relu_backward_kernel<<<blocks, threads>>>(grad, input, out, n);
+  int blocks = (n + kElementwiseThreads - 1) / kElementwiseThreads;
+  relu_backward_kernel<<<blocks, kElementwiseThreads>>>(grad, input, out, n);
   return CUDA_CHECK(cudaGetLastError());
 }
 
 bool cuda_add_bias(const float* a, const float* b, float* out, int m, int n) {
+  // `threads` 是二维块大小，`blocks` 是二维网格大小。
   dim3 threads(16, 16);
   dim3 blocks((n + threads.x - 1) / threads.x, (m + threads.y - 1) / threads.y);
   add_bias_kernel<<<blocks, threads>>>(a, b, out, m, n);
@@ -181,26 +255,31 @@ bool cuda_sum_rows(const float* a, float* out, int m, int n) {
 bool cuda_matmul(const float* A, const float* B, float* C,
                  int a_rows, int a_cols, int b_rows, int b_cols,
                  int transA, int transB) {
-  int A_rows_t = transA ? a_cols : a_rows;
-  int B_cols_t = transB ? b_rows : b_cols;
-  dim3 threads(16, 16);
-  dim3 blocks((B_cols_t + threads.x - 1) / threads.x, (A_rows_t + threads.y - 1) / threads.y);
-  matmul_kernel<<<blocks, threads>>>(A, B, C, a_rows, a_cols, b_rows, b_cols, transA, transB);
+  // `M` 与 `N` 是输出矩阵的行列数。
+  int M = transA ? a_cols : a_rows;
+  int N = transB ? b_rows : b_cols;
+  dim3 threads(kMatmulTile, kMatmulTile);
+  dim3 blocks((N + kMatmulTile - 1) / kMatmulTile, (M + kMatmulTile - 1) / kMatmulTile);
+  matmul_tiled_kernel<false><<<blocks, threads>>>(A, B, nullptr, C, a_rows, a_cols, b_rows, b_cols, transA, transB);
   return CUDA_CHECK(cudaGetLastError());
 }
 
-__global__ void sum_kernel(const float* a, float* out, int n) {
-  int idx = blockIdx.x * blockDim.x + threadIdx.x;
-  if (idx < n) {
-    atomicAdd(out, a[idx]);
-  }
+bool cuda_matmul_bias(const float* A, const float* B, const float* bias, float* C,
+                      int a_rows, int a_cols, int b_rows, int b_cols,
+                      int transA, int transB) {
+  int M = transA ? a_cols : a_rows;
+  int N = transB ? b_rows : b_cols;
+  dim3 threads(kMatmulTile, kMatmulTile);
+  dim3 blocks((N + kMatmulTile - 1) / kMatmulTile, (M + kMatmulTile - 1) / kMatmulTile);
+  matmul_tiled_kernel<true><<<blocks, threads>>>(A, B, bias, C, a_rows, a_cols, b_rows, b_cols, transA, transB);
+  return CUDA_CHECK(cudaGetLastError());
 }
 
 bool cuda_sum(const float* a, float* out, int n) {
-  int threads = 256;
-  int blocks = (n + threads - 1) / threads;
-  sum_kernel<<<blocks, threads>>>(a, out, n);
+  int blocks = (n + kElementwiseThreads - 1) / kElementwiseThreads;
+  blocks = blocks > 1024 ? 1024 : blocks;
+  sum_kernel<<<blocks, kElementwiseThreads>>>(a, out, n);
   return CUDA_CHECK(cudaGetLastError());
 }
 
-}
+}  // extern "C"

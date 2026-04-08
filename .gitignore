@@ -28,4 +28,5 @@ venv/
 .DS_Store
 .idea/
 .vscode/
+.humanize/
 minigrad/*.so

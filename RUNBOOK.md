@@ -4,6 +4,7 @@
 
 1. 安装依赖并编译扩展：
 ```bash
+conda activate pt39
 pip install pybind11
 export CUDA_ARCH=sm_89   # RTX 4070 SUPER
 python setup.py build_ext --inplace
@@ -11,6 +12,7 @@ python setup.py build_ext --inplace
 
 2. 运行示例：
 ```bash
+conda activate pt39
 python examples/train_mlp.py
 ```
 
@@ -31,11 +33,11 @@ python examples/train_mlp.py
 ```mermaid
 flowchart LR
     A[Python 模型代码] --> B[构建高层 IR 图]
-    B --> C[Graph Passes]
+    B --> C[SSA/Graph Passes]
     C --> D[Lower 到低层算子]
     D --> E[Schedule]
     E --> F[Codegen
-KernelCall 序列]
+融合调用 + 临时值规划]
     F --> G[Runtime 执行 CUDA Kernel]
     G --> H[得到前向输出]
     H --> I[IR 自动微分]
@@ -65,6 +67,22 @@ loss = MSELoss()(model(x_t), y_t)
 ```python
 session.compile(loss.vid)
 ```
+
+如果你想把每一层编译产物都落到文件里：
+```python
+from minigrad import CompilationOptions
+
+session.compile(
+    loss.vid,
+    options=CompilationOptions(debug_dump_dir="debug/latest_compile"),
+)
+```
+
+会生成这些可读文件：
+- `debug/latest_compile/forward_pipeline/*`
+- `debug/latest_compile/backward_pipeline/*`
+- `debug/latest_compile/codegen/forward_plan.txt`
+- `debug/latest_compile/codegen/backward_plan.txt`
 
 3. 训练循环（每轮执行）：
 ```python
@@ -132,7 +150,7 @@ python setup.py build_ext --inplace
 - 在 `minigrad/passes.py` 或 `minigrad/runtime.py` 增加 lower/执行逻辑
 
 2. 新 Pass：
-- 在 `minigrad/passes.py` 注册并放进 `run_passes`
+- 在 `minigrad/passes.py` 注册并放进 pass pipeline
 
 3. 新后端：
 - 新增 Runtime/Codegen 层
